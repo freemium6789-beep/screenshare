@@ -1,0 +1,137 @@
+<!DOCTYPE html><html><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'><title>Screen Share</title><style>
+html,body{margin:0;height:100%;background:#000;font-family:Segoe UI,Arial,sans-serif;color:#ddd;overflow:hidden}
+body.obs{background:transparent}
+#v{width:100%;height:100%;object-fit:contain;display:block;background:transparent}
+#m{position:fixed;left:0;right:0;top:45%;text-align:center;font-size:20px;pointer-events:none}
+#b{position:fixed;right:10px;top:10px;display:flex;gap:6px;opacity:.35;align-items:center}#b:hover{opacity:1}
+#b button,#b select{padding:6px 10px;border:0;border-radius:4px;background:#333;color:#fff;cursor:pointer}
+#i{position:fixed;left:10px;bottom:8px;font-size:12px;opacity:.5}
+body.obs #b,body.obs #i,body.obs #m{display:none}
+#b,#i{transition:opacity .4s}
+body.idle #b,body.idle #i{opacity:0;pointer-events:none}
+body.idle{cursor:none}
+</style></head><body>
+<video id='v' autoplay muted playsinline></video><div id='m'>Connecting...</div>
+<div id='b'><select id='cd'><option value='h264'>H.264</option><option value='vp8'>VP8</option><option value='vp9'>VP9</option><option value='av1'>AV1</option></select>
+<button id='rm'>Room</button><button id='fl'>Files</button><button id='snd'>Sound</button><button id='fs'>Fullscreen</button></div>
+<div id='i'></div>
+<script>
+function rlog(m){try{fetch('/api/log'+location.search,{method:'POST',headers:{'X-SS':'1'},body:String(m).slice(0,500)}).catch(function(){});}catch(e){}}
+window.onerror=function(m){rlog('page error: '+m);};
+var Q=new URLSearchParams(location.search);
+var buf=Math.max(0,parseInt(Q.get('buf')||'0',10)||0),pj=0,pe=0;
+var obs=Q.get('obs')==='1',src=(Q.get('src')||'screen').toLowerCase(),codec=(Q.get('codec')||'h264').toLowerCase();
+var v=document.getElementById('v'),m=document.getElementById('m'),inf=document.getElementById('i'),cd=document.getElementById('cd'),cur=null;
+document.title=src==='screen'?'Screen Share':src;
+if(obs)document.body.className='obs';
+if(Q.get('fit')==='cover')v.style.objectFit='cover';
+cd.value=codec;if(!cd.value){codec='h264';cd.value='h264';}
+function waitIce(pc){return new Promise(function(res){
+  if(pc.iceGatheringState==='complete')return res();
+  var t=setTimeout(res,2500);
+  pc.addEventListener('icegatheringstatechange',function(){if(pc.iceGatheringState==='complete'){clearTimeout(t);res();}});
+});}
+function prefer(tr,c){
+  try{
+    var caps=RTCRtpReceiver.getCapabilities('video');
+    if(!caps||!tr.setCodecPreferences)return;
+    var want={h264:'video/h264',vp8:'video/vp8',vp9:'video/vp9',av1:'video/av1'}[c];
+    if(!want)return;
+    var first=[],rest=[];
+    caps.codecs.forEach(function(k){(k.mimeType.toLowerCase()===want?first:rest).push(k);});
+    if(!first.length)return;
+    var score=function(k){var f=(k.sdpFmtpLine||'').toLowerCase();
+      return (f.indexOf('packetization-mode=1')>=0?2:0)+(f.indexOf('profile-level-id=42e0')>=0?1:0);};
+    first.sort(function(a,b){return score(b)-score(a);});
+    tr.setCodecPreferences(first.concat(rest));
+  }catch(e){}
+}
+async function connect(){
+  if(cur){try{cur.close();}catch(e){}cur=null;}
+  var pc=new RTCPeerConnection({iceServers:[]});cur=pc;
+  var drop=function(){
+    if(cur!==pc)return;cur=null;clearTimeout(wd);
+    rlog('viewer '+src+' dropped: connection='+pc.connectionState+' ice='+pc.iceConnectionState);
+    try{pc.close();}catch(e){}
+    m.style.display='';m.textContent='Reconnecting...';setTimeout(connect,1500);
+  };
+  var wd=setTimeout(function(){if(cur===pc&&pc.connectionState!=='connected'){rlog('viewer '+src+' gave up waiting (connection='+pc.connectionState+' ice='+pc.iceConnectionState+')');drop();}},15000);
+  var tv=pc.addTransceiver('video',{direction:'recvonly'});
+  prefer(tv,codec);
+  pc.addTransceiver('audio',{direction:'recvonly'});
+  pc.ontrack=function(e){
+    try{e.receiver.jitterBufferTarget=buf;}catch(x){}
+    try{e.receiver.playoutDelayHint=buf/1000;}catch(x){}
+    if(v.srcObject!==e.streams[0])v.srcObject=e.streams[0];
+    if(obs){v.muted=false;v.play().catch(function(){v.muted=true;});}
+  };
+  pc.onconnectionstatechange=function(){
+    var s=pc.connectionState;
+    if(s==='connected'){clearTimeout(wd);m.style.display='none';}
+    else if(s==='failed'||s==='closed')drop();
+    else if(s==='disconnected')setTimeout(function(){if(cur===pc&&pc.connectionState==='disconnected')drop();},4000);
+  };
+  try{
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitIce(pc);
+    var ac=new AbortController(),ft=setTimeout(function(){ac.abort();},25000);
+    var r=await fetch('/api/offer'+location.search,{method:'POST',body:pc.localDescription.sdp,signal:ac.signal});clearTimeout(ft);
+    if(r.status!==200){
+      clearTimeout(wd);if(cur===pc)cur=null;pc.close();m.style.display='';
+      m.textContent=r.status===503?'Waiting for the host to start sharing...':'Retrying...';
+      setTimeout(connect,2000);return;
+    }
+    await pc.setRemoteDescription({type:'answer',sdp:await r.text()});
+  }catch(e){rlog('viewer '+src+' error: '+e);drop();}
+}
+function sel(rep){
+  var tid=null,pair=null,best=null;
+  rep.forEach(function(x){if(x.type==='transport'&&x.selectedCandidatePairId)tid=x.selectedCandidatePairId;});
+  rep.forEach(function(x){
+    if(x.type!=='candidate-pair')return;
+    if(tid&&x.id===tid)pair=x;
+    else if(!best&&(x.nominated||x.state==='succeeded'))best=x;
+  });
+  pair=pair||best;
+  if(!pair)return null;
+  if(pair.currentRoundTripTime!==undefined)return pair.currentRoundTripTime;
+  if(pair.responsesReceived>0&&pair.totalRoundTripTime!==undefined)return pair.totalRoundTripTime/pair.responsesReceived;
+  return null;
+}
+async function stats(){
+  if(!cur||cur.connectionState!=='connected'||obs)return;
+  try{
+    var rep=await cur.getStats(),codecs={},inb=null,rtt=null;
+    rep.forEach(function(x){
+      if(x.type==='codec')codecs[x.id]=x.mimeType;
+      if(x.type==='inbound-rtp'&&x.kind==='video')inb=x;
+      if(x.type==='candidate-pair'&&x.nominated&&x.currentRoundTripTime!==undefined)rtt=x.currentRoundTripTime;
+    });
+    if(inb){
+      var bf=' | buffer n/a';
+      if(inb.jitterBufferEmittedCount){
+        var dj=inb.jitterBufferDelay-pj,de=inb.jitterBufferEmittedCount-pe;
+        if(de>0&&dj>=0)bf=' | buffer '+Math.round(dj/de*1000)+' ms';
+        pj=inb.jitterBufferDelay;pe=inb.jitterBufferEmittedCount;
+      }
+      inf.textContent=(codecs[inb.codecId]||'').replace('video/','')+' '+(inb.frameWidth||'?')+'x'+(inb.frameHeight||'?')+' '+Math.round(inb.framesPerSecond||0)+' fps'+bf+(inb.jitter!==undefined?' | jitter '+Math.round(inb.jitter*1000)+' ms':'')+' | ping '+(function(r){return r!==null?Math.round(r*1000)+' ms':'n/a';})(sel(rep));
+    }
+  }catch(e){}
+}
+setInterval(stats,2000);
+cd.onchange=function(){codec=cd.value;connect();};
+document.getElementById('fs').onclick=function(){
+  if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen();
+};
+document.getElementById('rm').onclick=function(){window.open('/room'+location.search,'_blank');};
+document.getElementById('fl').onclick=function(){window.open('/files'+location.search,'_blank');};
+document.getElementById('snd').onclick=function(){v.muted=!v.muted;v.play();this.textContent=v.muted?'Sound':'Mute';};
+(function(){var t,lx=-1,ly=-1,b=document.body;
+function wake(){b.classList.remove('idle');clearTimeout(t);t=setTimeout(function(){b.classList.add('idle');},3000);}
+document.addEventListener('mousemove',function(e){if(e.clientX!==lx||e.clientY!==ly){lx=e.clientX;ly=e.clientY;wake();}},{passive:true});
+['mousedown','keydown','touchstart','wheel'].forEach(function(n){document.addEventListener(n,wake,{passive:true});});
+wake();})();
+window.addEventListener('online',function(){if(!cur||cur.connectionState!=='connected')connect();});
+connect();
+</script></body></html>

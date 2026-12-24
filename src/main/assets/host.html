@@ -1,0 +1,239 @@
+<!DOCTYPE html><html><head><meta charset='utf-8'><title>Screen Share - Host</title><style>
+body{font-family:Segoe UI,Arial,sans-serif;background:#1b1b1b;color:#eee;margin:0;padding:14px}
+button{padding:9px 14px;font-size:14px;border:0;border-radius:6px;background:#2d7ff9;color:#fff;cursor:pointer}
+button.stop{background:#c62828}select,input[type=text]{padding:5px;font-size:14px;max-width:100%}
+.card{background:#262626;border-radius:8px;padding:12px;margin-bottom:12px}
+video{width:100%;max-height:150px;background:#000;border-radius:6px;margin-top:10px}
+.s{margin:8px 0;font-size:14px}.d{color:#aaa;font-size:12px}h3{margin:0 0 8px 0;font-size:16px}
+</style></head><body>
+<h2 style='margin:0 0 12px 0'>Screen Share - Host</h2>
+<div class='card'><h3>Add a source</h3>
+<button id='addS'>+ Add screen or window</button> <span class='d'>Click again for a second screen. Each source gets its own link.</span>
+<div class='s'>Quality: <select id='br'>
+<option value='4000'>Standard (4 Mbps)</option><option value='8000' selected>High (8 Mbps)</option>
+<option value='15000'>Very high (15 Mbps)</option></select>
+Resolution: <select id='rs'><option value='1080' selected>Up to 1080p</option><option value='720'>720p</option>
+<option value='1440'>Up to 1440p</option><option value='0'>Native (no limit)</option></select></div>
+<div class='s'><label><input type='checkbox' id='lo'> Low delay mode</label> <span class='d'>Caps the bitrate and drops detail before adding delay. Leave unticked to keep the picture sharp.</span></div>
+<div class='s'>FPS: <select id='fp'><option value='30' selected>30</option><option value='60'>60</option><option value='15'>15</option></select>
+Priority: <select id='pr'><option value='detail' selected>Sharpness (keeps resolution)</option>
+<option value='motion'>Smoothness (keeps FPS)</option></select></div>
+<hr style='border:0;border-top:1px solid #383838;margin:12px 0'>
+<div class='s'><select id='cam'></select> <select id='res'><option value='1280x720'>720p</option><option value='1920x1080'>1080p</option></select>
+<label><input type='checkbox' id='mic'> Microphone</label></div>
+<button id='addC'>+ Add camera</button> <span id='msg' class='d'></span></div>
+<div class='card'><h3>Control room</h3><button id='goR'>Open control room</button> <button id='cpR'>Copy link</button>
+<div class='d' style='margin-top:6px'>One page that shows every live source side by side. Send this link to anyone who should see all of them.</div></div>
+<h3 style='margin:4px 0 8px 0'>Live sources</h3>
+<div id='list'></div><div class='d' id='none' style='margin-bottom:12px'>Nothing shared yet.</div>
+<div class='card'><h3>Files</h3><button id='goF'>Open file sharing</button> <span class='d'>Upload files for viewers, or delete them.</span></div>
+<div class='s' id='st'>Viewers connected: 0</div>
+<div class='d' id='ss'></div>
+<div class='d'>Each source has its own link (Copy link on its card) for a single full-screen view, or add obs=1 to the link for an OBS Browser Source.
+Tick Share system audio in the screen picker for sound. You can minimize this window, but do not close it while sharing.</div>
+<script>
+function rlog(m){try{fetch('/api/log'+location.search,{method:'POST',headers:{'X-SS':'1'},body:String(m).slice(0,500)}).catch(function(){});}catch(e){}}
+window.onerror=function(m){rlog('page error: '+m);};
+var S={},peers={},looping=false,pinfo={pin:'',base:[]};
+var KQ=location.search;
+function api(p,extra){var q=KQ;if(extra)q+=(q?'&':'?')+extra;return p+q;}
+function $(i){return document.getElementById(i);}
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
+function waitIce(pc){return new Promise(function(res){
+  if(pc.iceGatheringState==='complete')return res();
+  var t=setTimeout(res,2500);
+  pc.addEventListener('icegatheringstatechange',function(){if(pc.iceGatheringState==='complete'){clearTimeout(t);res();}});
+});}
+function anyStream(){return Object.keys(S).length>0;}
+function baseUrl(){return pinfo.base.length?pinfo.base[0]:location.origin+'/';}
+function pinQ(){return pinfo.pin?'pin='+encodeURIComponent(pinfo.pin):'';}
+function linkFor(id){return baseUrl()+'?'+(pinfo.pin?pinQ()+'&':'')+'src='+encodeURIComponent(id);}
+function roomLink(){return baseUrl()+'room'+(pinfo.pin?'?'+pinQ():'');}
+function copy(text){
+  try{navigator.clipboard.writeText(text).catch(function(){prompt('Copy this link:',text);});}
+  catch(e){prompt('Copy this link:',text);}
+}
+function low(){return $('lo').checked;}
+function kbpsFor(src){
+  var o=S[src],cam=!!o&&o.type==='camera';
+  var k=cam?5000:parseInt($('br').value,10);
+  return low()?Math.min(k,cam?3500:6000):k;
+}
+function hint(){return low()?'motion':$('pr').value;}
+function count(){
+  var n=0;for(var k in peers){if(peers[k].pc.connectionState==='connected')n++;}
+  $('st').textContent='Viewers connected: '+n;
+  fetch(api('/api/count','n='+n),{method:'POST'}).catch(function(){});
+}
+function boost(sdp,kbps){
+  var parts=sdp.split('\r\nm=');
+  for(var i=1;i<parts.length;i++){
+    if(parts[i].indexOf('video')===0){
+      parts[i]=parts[i].replace(/(a=fmtp:\d+ )((?!apt=)[^\r\n]*)/g,function(m,a,b){
+        return a+b+';x-google-start-bitrate='+Math.round(kbps*0.8)+';x-google-min-bitrate='+Math.round(kbps*0.6)+';x-google-max-bitrate='+kbps;
+      });
+    }
+  }
+  return parts.join('\r\nm=');
+}
+function tune(id){
+  var P=peers[id];if(!P)return;
+  var o=S[P.src];var cam=!!o&&o.type==='camera';
+  P.pc.getSenders().forEach(function(s){
+    if(!s.track||s.track.kind!=='video')return;
+    var p=s.getParameters();
+    if(!p.encodings||!p.encodings.length)p.encodings=[{}];
+    p.encodings[0].maxBitrate=kbpsFor(P.src)*1000;
+    p.encodings[0].maxFramerate=cam?30:parseInt($('fp').value,10);
+    p.encodings[0].scaleResolutionDownBy=1;
+    p.encodings[0].priority='high';p.encodings[0].networkPriority='high';
+    p.degradationPreference=(low()||cam||$('pr').value==='motion')?'maintain-framerate':'maintain-resolution';
+    s.setParameters(p).catch(function(){});
+  });
+}
+async function handle(id,src,sdp){
+  var o=S[src];if(!o)return;
+  var stream=o.stream;
+  var pc=new RTCPeerConnection({iceServers:[]});peers[id]={pc:pc,src:src};
+  pc.onconnectionstatechange=function(){
+    var s=pc.connectionState;
+    if(s==='connected')tune(id);
+    if(s==='failed')rlog('host: connection to a viewer failed (ice='+pc.iceConnectionState+')');
+    if(s==='failed'||s==='closed'){try{pc.close();}catch(e){}delete peers[id];}
+    count();
+  };
+  try{
+    try{await pc.setRemoteDescription({type:'offer',sdp:boost(sdp,kbpsFor(src))});}
+    catch(e){await pc.setRemoteDescription({type:'offer',sdp:sdp});}
+    stream.getTracks().forEach(function(t){pc.addTrack(t,stream);});
+    await pc.setLocalDescription(await pc.createAnswer());
+    await waitIce(pc);
+    var aac=new AbortController(),at=setTimeout(function(){aac.abort();},10000);
+    await fetch(api('/api/answer','id='+id),{method:'POST',body:pc.localDescription.sdp,signal:aac.signal});clearTimeout(at);
+  }catch(e){rlog('host: could not answer a viewer: '+e);try{pc.close();}catch(x){}delete peers[id];}
+}
+async function loop(){
+  if(looping)return;looping=true;
+  while(anyStream()){
+    try{
+      var pac=new AbortController(),pt=setTimeout(function(){pac.abort();},32000);
+      var r=await fetch(api('/api/poll'),{signal:pac.signal});clearTimeout(pt);
+      if(r.status!==200&&r.status!==204)await sleep(1000);
+      if(r.status===200){
+        var t=await r.text();var a=t.indexOf('\n');var b=t.indexOf('\n',a+1);
+        handle(t.substring(0,a),t.substring(a+1,b),t.substring(b+1));
+      }
+    }catch(e){await sleep(1000);}
+  }
+  looping=false;
+}
+function newId(type){for(var n=1;;n++){var id=n===1?type:type+n;if(!S[id])return id;}}
+function defLabel(id,type){var num=id.substring(type.length);return (type==='camera'?'Camera':'Screen')+(num?' '+num:'');}
+function announce(o){
+  return fetch(api('/api/ready','src='+o.id+'&on=1&label='+encodeURIComponent(o.label)),{method:'POST'});
+}
+function showNone(){$('none').style.display=anyStream()?'none':'';}
+function makeCard(o){
+  var c=document.createElement('div');c.className='card';
+  var h=document.createElement('div');h.className='s';
+  var nm=document.createElement('input');nm.type='text';nm.value=o.label;nm.style.width='130px';
+  nm.onchange=function(){o.label=nm.value.replace(/^\s+|\s+$/g,'')||defLabel(o.id,o.type);nm.value=o.label;announce(o);};
+  var cp=document.createElement('button');cp.textContent='Copy link';cp.onclick=function(){copy(linkFor(o.id));};
+  var en=document.createElement('button');en.textContent='Stop';en.className='stop';en.onclick=function(){stopSrc(o.id);};
+  var tg=document.createElement('span');tg.className='d';tg.textContent=' ID: '+o.id;
+  h.appendChild(nm);h.appendChild(document.createTextNode(' '));h.appendChild(cp);
+  h.appendChild(document.createTextNode(' '));h.appendChild(en);h.appendChild(tg);
+  var pv=document.createElement('video');pv.muted=true;pv.autoplay=true;pv.playsInline=true;pv.srcObject=o.stream;
+  c.appendChild(h);c.appendChild(pv);
+  $('list').appendChild(c);o.card=c;
+}
+function begin(id,type,st){
+  var o={id:id,type:type,stream:st,label:defLabel(id,type),card:null};
+  S[id]=o;makeCard(o);showNone();
+  st.getVideoTracks()[0].onended=function(){stopSrc(id);};
+  announce(o).then(function(){count();loop();});
+}
+function stopSrc(id){
+  var o=S[id];if(!o)return;
+  delete S[id];
+  o.stream.getTracks().forEach(function(t){t.stop();});
+  if(o.card&&o.card.parentNode)o.card.parentNode.removeChild(o.card);
+  for(var pid in peers){if(peers[pid].src===id){try{peers[pid].pc.close();}catch(e){}delete peers[pid];}}
+  fetch(api('/api/ready','src='+id+'&on=0'),{method:'POST'}).catch(function(){});
+  showNone();count();
+}
+async function listCams(){
+  try{
+    var d=await navigator.mediaDevices.enumerateDevices();
+    var sel=$('cam'),keep=sel.value,n=0;sel.innerHTML='';
+    d.forEach(function(x){
+      if(x.kind==='videoinput'){n++;var o=document.createElement('option');o.value=x.deviceId;o.textContent=x.label||('Camera '+n);sel.appendChild(o);}
+    });
+    if(keep)sel.value=keep;
+  }catch(e){}
+}
+function screenConstraints(){
+  var h=parseInt($('rs').value,10),f=parseInt($('fp').value,10);
+  var c={frameRate:{ideal:f,max:f}};
+  if(h>0){c.height={max:h};c.width={max:Math.round(h*16/9)};}
+  return c;
+}
+$('addS').onclick=async function(){
+  var st;
+  try{st=await navigator.mediaDevices.getDisplayMedia({video:screenConstraints(),audio:true});}
+  catch(e){rlog('host: capture not started: '+e.name+' '+e.message);$('msg').textContent='Not started: '+e.name;return;}
+  $('msg').textContent='';
+  st.getVideoTracks()[0].contentHint=hint();
+  begin(newId('screen'),'screen',st);
+};
+$('addC').onclick=async function(){
+  var wh=$('res').value.split('x');
+  var c={video:{width:{ideal:parseInt(wh[0],10)},height:{ideal:parseInt(wh[1],10)},frameRate:{ideal:30}},audio:$('mic').checked};
+  if($('cam').value)c.video.deviceId={exact:$('cam').value};
+  var st;
+  try{st=await navigator.mediaDevices.getUserMedia(c);}
+  catch(e){rlog('host: capture not started: '+e.name+' '+e.message);$('msg').textContent='Not started: '+e.name;return;}
+  $('msg').textContent='';
+  st.getVideoTracks()[0].contentHint='motion';
+  begin(newId('camera'),'camera',st);listCams();
+};
+$('goR').onclick=function(){window.open('/room'+KQ,'_blank');};
+$('cpR').onclick=function(){copy(roomLink());};
+$('goF').onclick=function(){window.open('/files'+KQ,'_blank');};
+function applyScreen(){
+  for(var k in S){
+    if(S[k].type==='screen')S[k].stream.getVideoTracks()[0].applyConstraints(screenConstraints()).catch(function(){});
+  }
+  for(var id in peers)tune(id);
+}
+$('br').onchange=function(){for(var id in peers)tune(id);};
+$('rs').onchange=applyScreen;
+$('fp').onchange=applyScreen;
+$('pr').onchange=function(){
+  for(var k in S){if(S[k].type==='screen')S[k].stream.getVideoTracks()[0].contentHint=hint();}
+  applyScreen();
+};
+$('lo').onchange=$('pr').onchange;
+async function hostStats(){
+  var lines=[];
+  for(var id in peers){
+    var P=peers[id];if(P.pc.connectionState!=='connected')continue;
+    try{
+      var rep=await P.pc.getStats(),codecs={},out=null;
+      rep.forEach(function(x){
+        if(x.type==='codec')codecs[x.id]=x.mimeType;
+        if(x.type==='outbound-rtp'&&x.kind==='video')out=x;
+      });
+      if(out)lines.push(P.src+': '+(codecs[out.codecId]||'').replace('video/','')+' '+(out.frameWidth||'?')+'x'+(out.frameHeight||'?')+' '+Math.round(out.framesPerSecond||0)+' fps'+(out.qualityLimitationReason&&out.qualityLimitationReason!=='none'?' (limited by '+out.qualityLimitationReason+')':''));
+    }catch(e){}
+  }
+  $('ss').textContent=lines.slice(0,4).join('  |  ');
+}
+setInterval(hostStats,2000);
+fetch(api('/api/links')).then(function(r){return r.json();}).then(function(j){pinfo=j;}).catch(function(){});
+function primeCams(){
+  navigator.mediaDevices.getUserMedia({video:true}).then(function(t){t.getTracks().forEach(function(x){x.stop();});listCams();}).catch(function(e){rlog('host: camera list not available: '+e.name);listCams();});
+}
+try{navigator.mediaDevices.addEventListener('devicechange',listCams);}catch(e){}
+listCams();primeCams();
+</script></body></html>

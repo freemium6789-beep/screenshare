@@ -1,0 +1,185 @@
+<!DOCTYPE html><html><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'><title>Control room</title><style>
+html,body{margin:0;min-height:100%;background:#111;color:#ddd;font-family:Segoe UI,Arial,sans-serif}
+#top{display:flex;gap:8px;align-items:center;padding:8px 12px;background:#1b1b1b;position:sticky;top:0;z-index:5}
+#top h3{margin:0;font-size:16px;flex:1}
+#top button,#top select,.t button{padding:6px 10px;border:0;border-radius:4px;background:#333;color:#fff;cursor:pointer;font-size:13px}
+#g{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:8px;padding:8px}
+.t{position:relative;background:#000;border-radius:6px;overflow:hidden;border:1px solid #2a2a2a}
+.t.big{grid-column:1/-1}
+.t video{width:100%;aspect-ratio:16/9;object-fit:contain;display:block;background:#000}
+.t.big video{max-height:82vh}
+.t:fullscreen{display:flex;align-items:center}
+.t:fullscreen video{height:100%;aspect-ratio:auto}
+.bar{position:absolute;left:0;right:0;top:0;display:flex;gap:4px;align-items:center;padding:6px;background:linear-gradient(#000b,#0000);z-index:2}
+.bar b{flex:1;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar button{opacity:.7}.bar button:hover{opacity:1}
+.inf{position:absolute;left:8px;bottom:6px;font-size:11px;opacity:.6;z-index:2}
+.st{position:absolute;left:0;right:0;top:45%;text-align:center;pointer-events:none;z-index:1}
+#e{text-align:center;margin-top:20vh;font-size:18px;color:#999;padding:0 20px}
+#top,.bar,.inf{transition:opacity .4s}
+body.idle #top,body.idle .bar,body.idle .inf{opacity:0;pointer-events:none}
+body.idle{cursor:none}
+</style></head><body>
+<div id='top'><h3>Control room <span id='n' style='font-weight:normal;color:#999'></span></h3>
+<select id='cd'><option value='h264'>H.264</option><option value='vp8'>VP8</option><option value='vp9'>VP9</option><option value='av1'>AV1</option></select>
+<button id='fl'>Files</button></div>
+<div id='g'></div>
+<div id='e'>Waiting for sources... start a screen or camera in the host window.</div>
+<script>
+function rlog(m){try{fetch('/api/log'+location.search,{method:'POST',headers:{'X-SS':'1'},body:String(m).slice(0,500)}).catch(function(){});}catch(e){}}
+window.onerror=function(m){rlog('page error: '+m);};
+var Q=location.search,T={},codec='h264';
+var pin=new URLSearchParams(Q).get('pin')||'';
+function $(i){return document.getElementById(i);}
+function qs(extra){return (Q?Q+'&':'?')+extra;}
+function linkFor(id){return location.origin+'/?'+(pin?'pin='+encodeURIComponent(pin)+'&':'')+'src='+encodeURIComponent(id);}
+function copy(text){
+  try{navigator.clipboard.writeText(text).catch(function(){prompt('Copy this link:',text);});}
+  catch(e){prompt('Copy this link:',text);}
+}
+function waitIce(pc){return new Promise(function(res){
+  if(pc.iceGatheringState==='complete')return res();
+  var t=setTimeout(res,2500);
+  pc.addEventListener('icegatheringstatechange',function(){if(pc.iceGatheringState==='complete'){clearTimeout(t);res();}});
+});}
+function prefer(tr,c){
+  try{
+    var caps=RTCRtpReceiver.getCapabilities('video');
+    if(!caps||!tr.setCodecPreferences)return;
+    var want={h264:'video/h264',vp8:'video/vp8',vp9:'video/vp9',av1:'video/av1'}[c];
+    if(!want)return;
+    var first=[],rest=[];
+    caps.codecs.forEach(function(k){(k.mimeType.toLowerCase()===want?first:rest).push(k);});
+    if(!first.length)return;
+    var score=function(k){var f=(k.sdpFmtpLine||'').toLowerCase();
+      return (f.indexOf('packetization-mode=1')>=0?2:0)+(f.indexOf('profile-level-id=42e0')>=0?1:0);};
+    first.sort(function(a,b){return score(b)-score(a);});
+    tr.setCodecPreferences(first.concat(rest));
+  }catch(e){}
+}
+async function connect(t){
+  if(t.dead)return;
+  if(t.pc){var old=t.pc;t.pc=null;try{old.close();}catch(e){}}
+  var pc=new RTCPeerConnection({iceServers:[]});t.pc=pc;
+  var drop=function(){
+    if(t.pc!==pc)return;t.pc=null;clearTimeout(wd);
+    rlog('room '+t.id+' dropped: connection='+pc.connectionState+' ice='+pc.iceConnectionState);
+    try{pc.close();}catch(e){}
+    t.st.style.display='';t.st.textContent='Reconnecting...';
+    setTimeout(function(){connect(t);},1500);
+  };
+  var wd=setTimeout(function(){if(t.pc===pc&&pc.connectionState!=='connected'){rlog('room '+t.id+' gave up waiting (connection='+pc.connectionState+' ice='+pc.iceConnectionState+')');drop();}},15000);
+  var tv=pc.addTransceiver('video',{direction:'recvonly'});prefer(tv,codec);
+  pc.addTransceiver('audio',{direction:'recvonly'});
+  pc.ontrack=function(e){
+    try{e.receiver.jitterBufferTarget=0;}catch(x){}
+    try{e.receiver.playoutDelayHint=0;}catch(x){}
+    if(t.v.srcObject!==e.streams[0])t.v.srcObject=e.streams[0];
+  };
+  pc.onconnectionstatechange=function(){
+    var s=pc.connectionState;
+    if(s==='connected'){clearTimeout(wd);t.st.style.display='none';}
+    else if(s==='failed'||s==='closed')drop();
+    else if(s==='disconnected')setTimeout(function(){if(t.pc===pc&&pc.connectionState==='disconnected')drop();},4000);
+  };
+  try{
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitIce(pc);
+    var ac=new AbortController(),ft=setTimeout(function(){ac.abort();},25000);
+    var r=await fetch('/api/offer'+qs('src='+encodeURIComponent(t.id)),{method:'POST',body:pc.localDescription.sdp,signal:ac.signal});clearTimeout(ft);
+    if(t.dead||t.pc!==pc){clearTimeout(wd);try{pc.close();}catch(e){}return;}
+    if(r.status!==200){
+      clearTimeout(wd);t.pc=null;try{pc.close();}catch(e){}
+      t.st.style.display='';t.st.textContent=r.status===503?'Waiting for the host...':'Retrying...';
+      setTimeout(function(){connect(t);},2000);return;
+    }
+    await pc.setRemoteDescription({type:'answer',sdp:await r.text()});
+  }catch(e){rlog('room '+t.id+' error: '+e);drop();}
+}
+function addTile(id,label){
+  var d=document.createElement('div');d.className='t';
+  var v=document.createElement('video');v.autoplay=true;v.muted=true;v.playsInline=true;
+  var bar=document.createElement('div');bar.className='bar';
+  var nm=document.createElement('b');nm.textContent=label||id;bar.appendChild(nm);
+  function btn(txt,fn){var b=document.createElement('button');b.textContent=txt;b.onclick=fn;bar.appendChild(b);return b;}
+  var snd=btn('Sound',function(){v.muted=!v.muted;v.play().catch(function(){});snd.textContent=v.muted?'Sound':'Mute';});
+  btn('Focus',function(){d.classList.toggle('big');});
+  btn('Full',function(){if(document.fullscreenElement)document.exitFullscreen();else d.requestFullscreen();});
+  btn('Open',function(){window.open(linkFor(id),'_blank');});
+  btn('Link',function(){copy(linkFor(id));});
+  var st=document.createElement('div');st.className='st';st.textContent='Connecting...';
+  var inf=document.createElement('div');inf.className='inf';
+  d.appendChild(v);d.appendChild(bar);d.appendChild(st);d.appendChild(inf);
+  var t={id:id,div:d,v:v,st:st,inf:inf,nm:nm,pc:null,dead:false,pj:0,pe:0};
+  $('g').appendChild(d);T[id]=t;connect(t);
+}
+function removeTile(id){
+  var t=T[id];if(!t)return;
+  t.dead=true;var pc=t.pc;t.pc=null;
+  if(pc){try{pc.close();}catch(e){}}
+  if(t.div.parentNode)t.div.parentNode.removeChild(t.div);
+  delete T[id];
+}
+async function refresh(){
+  try{
+    var r=await fetch('/api/sources'+Q);
+    if(!r.ok)return;
+    var j=await r.json(),seen={};
+    j.sources.forEach(function(s){
+      seen[s.id]=1;
+      if(!T[s.id])addTile(s.id,s.label);else T[s.id].nm.textContent=s.label||s.id;
+    });
+    Object.keys(T).forEach(function(id){if(!seen[id])removeTile(id);});
+    var n=Object.keys(T).length;
+    $('e').style.display=n?'none':'';
+    $('n').textContent=n?'('+n+' live)':'';
+  }catch(e){}
+}
+function sel(rep){
+  var tid=null,pair=null,best=null;
+  rep.forEach(function(x){if(x.type==='transport'&&x.selectedCandidatePairId)tid=x.selectedCandidatePairId;});
+  rep.forEach(function(x){
+    if(x.type!=='candidate-pair')return;
+    if(tid&&x.id===tid)pair=x;
+    else if(!best&&(x.nominated||x.state==='succeeded'))best=x;
+  });
+  pair=pair||best;
+  if(!pair)return null;
+  if(pair.currentRoundTripTime!==undefined)return pair.currentRoundTripTime;
+  if(pair.responsesReceived>0&&pair.totalRoundTripTime!==undefined)return pair.totalRoundTripTime/pair.responsesReceived;
+  return null;
+}
+async function stats(){
+  Object.keys(T).forEach(async function(id){
+    var t=T[id];
+    if(!t||!t.pc||t.pc.connectionState!=='connected')return;
+    try{
+      var rep=await t.pc.getStats(),codecs={},inb=null,rtt=null;
+      rep.forEach(function(x){
+        if(x.type==='codec')codecs[x.id]=x.mimeType;
+        if(x.type==='inbound-rtp'&&x.kind==='video')inb=x;
+        if(x.type==='candidate-pair'&&x.nominated&&x.currentRoundTripTime!==undefined)rtt=x.currentRoundTripTime;
+      });
+      if(inb){
+        var bf=' | buffer n/a';
+        if(inb.jitterBufferEmittedCount){
+          var dj=inb.jitterBufferDelay-t.pj,de=inb.jitterBufferEmittedCount-t.pe;
+          if(de>0&&dj>=0)bf=' | buffer '+Math.round(dj/de*1000)+' ms';
+          t.pj=inb.jitterBufferDelay;t.pe=inb.jitterBufferEmittedCount;
+        }
+        t.inf.textContent=(codecs[inb.codecId]||'').replace('video/','')+' '+(inb.frameWidth||'?')+'x'+(inb.frameHeight||'?')+' '+Math.round(inb.framesPerSecond||0)+' fps'+bf+(inb.jitter!==undefined?' | jitter '+Math.round(inb.jitter*1000)+' ms':'')+' | ping '+(function(r){return r!==null?Math.round(r*1000)+' ms':'n/a';})(sel(rep));
+      }
+    }catch(e){}
+  });
+}
+$('cd').onchange=function(){codec=this.value;Object.keys(T).forEach(function(id){connect(T[id]);});};
+$('fl').onclick=function(){window.open('/files'+Q,'_blank');};
+(function(){var t,lx=-1,ly=-1,b=document.body;
+function wake(){b.classList.remove('idle');clearTimeout(t);t=setTimeout(function(){b.classList.add('idle');},3000);}
+document.addEventListener('mousemove',function(e){if(e.clientX!==lx||e.clientY!==ly){lx=e.clientX;ly=e.clientY;wake();}},{passive:true});
+['mousedown','keydown','touchstart','wheel'].forEach(function(n){document.addEventListener(n,wake,{passive:true});});
+wake();})();
+window.addEventListener('online',function(){Object.keys(T).forEach(function(id){var t=T[id];if(t&&(!t.pc||t.pc.connectionState!=='connected'))connect(t);});});
+setInterval(refresh,2000);setInterval(stats,2000);refresh();
+</script></body></html>
