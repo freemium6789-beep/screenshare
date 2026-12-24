@@ -1,0 +1,7 @@
+plugins { id 'com.android.application' version '8.5.2' }
+android {
+  namespace 'com.spacejeff.screenshare'
+  compileSdk 34
+  defaultConfig { applicationId namespace; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+}
+dependencies { implementation 'io.github.webrtc-sdk:android:125.6422.07' }
